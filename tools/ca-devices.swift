@@ -38,6 +38,10 @@ for d in ids {
     let hasVol = AudioObjectHasProperty(d, &va)
     var va1 = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar, mScope: kAudioObjectPropertyScopeOutput, mElement: 1)
     let hasVol1 = AudioObjectHasProperty(d, &va1)
+    var ma = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioObjectPropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+    let hasMute = AudioObjectHasProperty(d, &ma)
+    var ma1 = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioObjectPropertyScopeOutput, mElement: 1)
+    let hasMute1 = AudioObjectHasProperty(d, &ma1)
     print(
         d,
         str(d, kAudioObjectPropertyName),
@@ -49,6 +53,8 @@ for d in ids {
         "canDefault=", prop(d, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeOutput, UInt32(0)),
         "vol(master)=", hasVol,
         "vol(ch1)=", hasVol1,
+        "mute(master)=", hasMute,
+        "mute(ch1)=", hasMute1,
         "transport=", String(format: "%08x", prop(d, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal, UInt32(0)))
     )
 }
