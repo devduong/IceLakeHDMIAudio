@@ -1,0 +1,8 @@
+*.sh
+*.txt
+*.o
+*.zip
+*.kext/
+build/
+.DS_Store
+._*
