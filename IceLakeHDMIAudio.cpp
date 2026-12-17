@@ -54,12 +54,14 @@ uint32_t gBlockedNullEvents        = 0;
 bool              gMuteControlActive        = false;
 bool              gVolumeMuteFeatureEnabled = true;
 bool              gVolumeMuteHookRouted     = false;
+bool              gWakeHookRouted           = false;
 bool              gVolumeControlActive      = false;
 volatile bool     gUserMuted                = false;
 volatile uint8_t  gUserVolumeRaw            = 254U;
 uint32_t          gActiveOutPinsMask        = 0;
 uint32_t          gVolumeChangeCount        = 0;
 uint32_t          gMuteChangeCount          = 0;
+uint32_t          gWakeRestoreCount         = 0;
 
 void *volatile gActive280FFunctionGroup = nullptr;
 void *volatile gActive280FCodec         = nullptr;
@@ -87,6 +89,10 @@ mach_vm_address_t gOrgChangeVolumeHandler    = 0;
 mach_vm_address_t gOrgBroadcastMute          = 0;
 mach_vm_address_t gOrgBroadcastVolume        = 0;
 mach_vm_address_t gOrgClipOutputSamples      = 0;
+
+// Batch 4 (S3 Sleep/Wake Auto-Recovery on AppleHDAFunctionGroup_80862807 + AppleHDAEngine)
+mach_vm_address_t gOrgFgPerformPowerRailRestore = 0;
+mach_vm_address_t gOrgPerformAudioEngineStart   = 0;
 
 template <typename Fn>
 static inline Fn vtableFn(const void *obj, size_t byteOffset) {
@@ -132,7 +138,7 @@ static void publishStatusTo(IORegistryEntry *entry) {
     if (!entry) {
         return;
     }
-    entry->setProperty("IceLakeHDMIAudio-Version", "1.0.7");
+    entry->setProperty("IceLakeHDMIAudio-Version", "1.0.8");
     entry->setProperty("IceLakeHDMIAudio-KextStarted", gKextStarted);
     entry->setProperty("IceLakeHDMIAudio-PatcherReady", gPatcherReady);
     entry->setProperty("IceLakeHDMIAudio-PrelinkHookRouted", gPrelinkHookRouted);
@@ -151,12 +157,14 @@ static void publishStatusTo(IORegistryEntry *entry) {
     entry->setProperty("IceLakeHDMIAudio-UnmutedPinsMask", static_cast<unsigned long long>(gUnmutedPinsMask), 32);
     entry->setProperty("IceLakeHDMIAudio-ActiveOutPinsMask", static_cast<unsigned long long>(gActiveOutPinsMask), 32);
     entry->setProperty("IceLakeHDMIAudio-VolumeMuteHookRouted", gVolumeMuteHookRouted);
+    entry->setProperty("IceLakeHDMIAudio-WakeHookRouted", gWakeHookRouted);
     entry->setProperty("IceLakeHDMIAudio-VolumeControlActive", gVolumeControlActive);
     entry->setProperty("IceLakeHDMIAudio-MuteControlActive", gMuteControlActive);
     entry->setProperty("IceLakeHDMIAudio-UserVolumeRaw", static_cast<unsigned long long>(gUserVolumeRaw), 32);
     entry->setProperty("IceLakeHDMIAudio-UserMuted", gUserMuted);
     entry->setProperty("IceLakeHDMIAudio-VolumeChangeCount", static_cast<unsigned long long>(gVolumeChangeCount), 32);
     entry->setProperty("IceLakeHDMIAudio-MuteChangeCount", static_cast<unsigned long long>(gMuteChangeCount), 32);
+    entry->setProperty("IceLakeHDMIAudio-WakeRestoreCount", static_cast<unsigned long long>(gWakeRestoreCount), 32);
     entry->setProperty("IceLakeHDMIAudio-BlockedNullEvents", static_cast<unsigned long long>(gBlockedNullEvents), 32);
 }
 
@@ -214,6 +222,9 @@ static IOReturn recordBlockedNullEvent(const char *caller, uint32_t extra = 0) {
     return kIOReturnNotReady;
 }
 
+static void ensureIceLakeCodecWakeState(bool preparePinsForWake);
+static void syncHardwarePinMuteState(const void *engine, bool muted);
+
 // ---------------------------------------------------------------------------
 // 0. AppleHDAHDMI_DPDriver crash-shield hooks
 //    Prevents null-pointer dereferences on mCodec (+0x158) or mFunctionGroup
@@ -233,12 +244,30 @@ static IOReturn wrapHdmiMessage(void *thisPtr, uint32_t type, IOService *provide
     return org ? org(thisPtr, type, provider, argument) : kIOReturnNotReady;
 }
 
+static inline bool isOurHdmiDriver(const void *thisPtr) {
+    if (!thisPtr || gActive280FFunctionGroup == nullptr) {
+        return false;
+    }
+    return *reinterpret_cast<void *const *>(static_cast<const uint8_t *>(thisPtr) + 0x160) == gActive280FFunctionGroup;
+}
+
 static IOReturn wrapHandleValidEDIDAction(void *thisPtr, void *headAssoc) {
     if (!isHdmiDriverReady(thisPtr) || headAssoc == nullptr) {
         return recordBlockedNullEvent("AppleHDAHDMI_DPDriver::handleValidEDIDAction");
     }
+    const bool ours = isOurHdmiDriver(thisPtr);
+    if (ours) {
+        ensureIceLakeCodecWakeState(true);
+    }
     auto org = reinterpret_cast<HandleEdidActionFn>(gOrgHandleValidEDID);
-    return org ? org(thisPtr, headAssoc) : kIOReturnNotReady;
+    IOReturn ret = org ? org(thisPtr, headAssoc) : kIOReturnNotReady;
+    if (ours) {
+        if (!gUserMuted) {
+            syncHardwarePinMuteState(nullptr, false);
+        }
+        publishStatus();
+    }
+    return ret;
 }
 
 static IOReturn wrapHandleInvalidEDIDAction(void *thisPtr, void *headAssoc) {
@@ -253,8 +282,19 @@ static IOReturn wrapHandleVideoFormatChangeAction(void *thisPtr, uint32_t fmt, v
     if (!isHdmiDriverReady(thisPtr) || headAssoc == nullptr) {
         return recordBlockedNullEvent("AppleHDAHDMI_DPDriver::handleVideoFormatChangeAction", fmt);
     }
+    const bool ours = isOurHdmiDriver(thisPtr);
+    if (ours) {
+        ensureIceLakeCodecWakeState(true);
+    }
     auto org = reinterpret_cast<HandleVideoFmtFn>(gOrgHandleVideoFmtChange);
-    return org ? org(thisPtr, fmt, headAssoc) : kIOReturnNotReady;
+    IOReturn ret = org ? org(thisPtr, fmt, headAssoc) : kIOReturnNotReady;
+    if (ours) {
+        if (!gUserMuted) {
+            syncHardwarePinMuteState(nullptr, false);
+        }
+        publishStatus();
+    }
+    return ret;
 }
 
 // ---------------------------------------------------------------------------
@@ -587,6 +627,9 @@ using PinSetControlFn = IOReturn (*)(void *thisPtr, uint8_t controlVal);
 
 static IOReturn wrapPinSetControl(void *thisPtr, uint8_t controlVal) {
     if (isOur280FWidget(thisPtr) && gBaseWidgetPinSetControl != 0) {
+        if (controlVal == 0x40U) {
+            ensureIceLakeCodecWakeState(true);
+        }
         auto baseFn = reinterpret_cast<PinSetControlFn>(gBaseWidgetPinSetControl);
         IOReturn ret = baseFn(thisPtr, controlVal);
         if (ret == kIOReturnSuccess || ret == static_cast<IOReturn>(0xe00002d7U)) {
@@ -674,6 +717,166 @@ using ClipOutputSamplesFn   = IOReturn (*)(void *thisPtr,
                                            void *audioStream);
 using GetNumFramesPerBufFn  = uint32_t (*)(void *thisPtr);
 
+static void ensureIceLakeCodecWakeState(bool preparePinsForWake) {
+    void *fg = gActive280FFunctionGroup;
+    void *codec = gActive280FCodec;
+    if (!codec && fg) {
+        codec = *reinterpret_cast<void *const *>(static_cast<const uint8_t *>(fg) + 0x10);
+        if (codec) {
+            gActive280FCodec = codec;
+        }
+    }
+    if (!codec) {
+        return;
+    }
+
+    auto execVerb = vtableFn<CodecExecVerbFn>(codec, 0x868);
+    uint32_t resp = 0;
+    uint32_t f81 = 0;
+    IOReturn rF81 = execVerb(codec, 2U, 0xF81U, 0U, &f81, 1U);
+    if (rF81 == kIOReturnSuccess) {
+        gVendorVerb0xF81 = f81;
+    }
+
+    if (rF81 != kIOReturnSuccess || (f81 & 0x3U) != 0x3U) {
+        (void)execVerb(codec, 1U, 0x705U, 0U, &resp, 1U);
+        (void)execVerb(codec, 2U, 0x781U, 0x3U, &resp, 1U);
+        if (execVerb(codec, 2U, 0xF81U, 0U, &f81, 1U) == kIOReturnSuccess) {
+            gVendorVerb0xF81 = f81;
+        }
+        ++gWakeRestoreCount;
+        ICL_LOG("Post-wake restored Ice Lake NID=2 0x781=0x3 (f81=0x%x, count=%u)",
+                gVendorVerb0xF81, gWakeRestoreCount);
+
+        static constexpr uint8_t kConvNids[4] = { 3U, 5U, 7U, 9U };
+        for (uint8_t conv : kConvNids) {
+            (void)execVerb(codec, conv, 0x70dU, 0U, &resp, 1U);
+            (void)execVerb(codec, conv, 0x73eU, 0U, &resp, 1U);
+            (void)execVerb(codec, conv, 0x73fU, 0U, &resp, 1U);
+        }
+    }
+
+    if (!preparePinsForWake) {
+        return;
+    }
+
+    uint32_t afgPwr = 0;
+    if (execVerb(codec, 1U, 0xF05U, 0U, &afgPwr, 1U) == kIOReturnSuccess &&
+        (afgPwr & 0x33U) != 0U) {
+        (void)execVerb(codec, 1U, 0x705U, 0U, &resp, 1U);
+    }
+
+    auto getWidget = fg ? vtableFn<GetWidgetFn>(fg, 0x218) : nullptr;
+    static constexpr uint8_t kPinNids[5] = { 4U, 6U, 8U, 10U, 11U };
+    for (uint8_t pin : kPinNids) {
+        void *widget = getWidget ? getWidget(fg, pin) : nullptr;
+        uint32_t pinPwr = 0;
+        if (execVerb(codec, pin, 0xF05U, 0U, &pinPwr, 1U) == kIOReturnSuccess &&
+            (pinPwr & 0x33U) != 0U) {
+            (void)execVerb(codec, pin, 0x705U, 0U, &resp, 1U);
+            if (widget != nullptr) {
+                // Verified in AppleHDAWidget::setPowerState (0x3a6bb, 0x3a8eb): +0x48 caches power state.
+                *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(widget) + 0x48) = 0U;
+            }
+        }
+        if (widget != nullptr) {
+            // Verified in AppleHDAWidget::setConnectionSelect (0x3b444): +0xf8 caches selected conn index.
+            const uint32_t cachedConn =
+                *reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(widget) + 0xf8);
+            if (cachedConn < 4U) {
+                uint32_t hwConn = 0;
+                if (execVerb(codec, pin, 0xF01U, 0U, &hwConn, 1U) == kIOReturnSuccess &&
+                    (hwConn & 0xffU) != cachedConn) {
+                    (void)execVerb(codec, pin, 0x701U, cachedConn, &resp, 1U);
+                }
+            }
+        }
+    }
+}
+
+static void ensureActivePinsDipTransmit() {
+    void *codec = gActive280FCodec;
+    if (!codec) {
+        return;
+    }
+
+    auto execVerb = vtableFn<CodecExecVerbFn>(codec, 0x868);
+    static constexpr uint8_t kPinNids[5] = { 4U, 6U, 8U, 10U, 11U };
+    static constexpr uint16_t kAspSlots[8] = {
+        0x00U, 0x11U, 0xf2U, 0xf3U, 0xf4U, 0xf5U, 0xf6U, 0xf7U
+    };
+
+    for (uint8_t pin : kPinNids) {
+        uint32_t pinCtl = 0;
+        uint32_t pinSense = 0;
+        if (execVerb(codec, pin, 0xF07U, 0U, &pinCtl, 1U) != kIOReturnSuccess ||
+            (pinCtl & 0x40U) == 0U) {
+            continue;
+        }
+        if (execVerb(codec, pin, 0xF09U, 0U, &pinSense, 1U) != kIOReturnSuccess ||
+            (pinSense & 0x80000000U) == 0U) {
+            continue;
+        }
+
+        uint32_t dipXmit = 0;
+        if (execVerb(codec, pin, 0xF32U, 0U, &dipXmit, 1U) == kIOReturnSuccess &&
+            (dipXmit & 0xc0U) != 0U) {
+            continue;
+        }
+
+        uint32_t resp = 0;
+        uint32_t hb0 = 0;
+        (void)execVerb(codec, pin, 0x730U, 0U, &resp, 1U);
+        IOReturn rHb = execVerb(codec, pin, 0xF31U, 0U, &hb0, 1U);
+        if (rHb != kIOReturnSuccess || (hb0 & 0xffU) != 0x84U) {
+            for (uint16_t slot : kAspSlots) {
+                (void)execVerb(codec, pin, 0x734U, slot, &resp, 1U);
+            }
+            uint32_t dipSizeRaw = 0;
+            uint32_t dipBytes = 32U;
+            if (execVerb(codec, pin, 0xF2EU, 0U, &dipSizeRaw, 1U) == kIOReturnSuccess) {
+                const uint32_t hwBytes = dipSizeRaw & 0xffU;
+                if (hwBytes > 0U && hwBytes <= 32U) {
+                    dipBytes = hwBytes;
+                }
+            }
+            (void)execVerb(codec, pin, 0x732U, 0U, &resp, 1U);
+            (void)execVerb(codec, pin, 0x730U, 0U, &resp, 1U);
+            static constexpr uint8_t kDpAudioInfoHdr[4] = { 0x84U, 0x1bU, 0x44U, 0x01U };
+            for (uint32_t i = 0; i < dipBytes; ++i) {
+                const uint32_t val = (i < 4U) ? kDpAudioInfoHdr[i] : 0U;
+                (void)execVerb(codec, pin, 0x731U, val, &resp, 1U);
+            }
+        }
+        (void)execVerb(codec, pin, 0x732U, 0xc0U, &resp, 1U);
+    }
+}
+
+using PerformPowerRailRestoreFn = IOReturn (*)(void *thisPtr);
+using PerformAudioEngineStartFn = IOReturn (*)(void *thisPtr);
+
+static IOReturn wrapFgPerformPowerRailRestore(void *thisPtr) {
+    auto org = reinterpret_cast<PerformPowerRailRestoreFn>(gOrgFgPerformPowerRailRestore);
+    IOReturn ret = org ? org(thisPtr) : kIOReturnError;
+    if (isOur280FFunctionGroup(thisPtr)) {
+        ensureIceLakeCodecWakeState(true);
+        publishStatus();
+    }
+    return ret;
+}
+
+static IOReturn wrapPerformAudioEngineStart(void *thisPtr) {
+    auto org = reinterpret_cast<PerformAudioEngineStartFn>(gOrgPerformAudioEngineStart);
+    IOReturn ret = org ? org(thisPtr) : kIOReturnError;
+    if (ret == kIOReturnSuccess && isOur280FEngine(thisPtr)) {
+        ensureIceLakeCodecWakeState(true);
+        ensureActivePinsDipTransmit();
+        syncHardwarePinMuteState(thisPtr, gUserMuted);
+        publishStatus();
+    }
+    return ret;
+}
+
 static void syncHardwarePinMuteState(const void *engine, bool muted) {
     void *codec = engine ? *reinterpret_cast<void *const *>(static_cast<const uint8_t *>(engine) + 0x120) : nullptr;
     if (!codec) {
@@ -703,9 +906,25 @@ static void syncHardwarePinMuteState(const void *engine, bool muted) {
                 }
             }
         } else if ((gActiveOutPinsMask & bit) != 0U) {
+            uint32_t pinPwr = 0;
             uint32_t resp = 0;
+            if (execVerb(codec, pin, 0xF05U, 0U, &pinPwr, 1U) == kIOReturnSuccess &&
+                (pinPwr & 0x33U) != 0U) {
+                (void)execVerb(codec, pin, 0x705U, 0U, &resp, 1U);
+            }
             if (execVerb(codec, pin, 0x3U, 0xb000U, &resp, 1U) == kIOReturnSuccess) {
-                gUnmutedPinsMask |= bit;
+                uint32_t ampL = 0x80U;
+                uint32_t ampR = 0x80U;
+                const bool rOk = (execVerb(codec, pin, 0x00BU, 0x8000U, &ampL, 1U) == kIOReturnSuccess) &&
+                                 (execVerb(codec, pin, 0x00BU, 0xA000U, &ampR, 1U) == kIOReturnSuccess);
+                if (rOk && ((ampL | ampR) & 0x80U) != 0U) {
+                    (void)execVerb(codec, pin, 0x3U, 0xb000U, &resp, 1U);
+                    (void)execVerb(codec, pin, 0x00BU, 0x8000U, &ampL, 1U);
+                    (void)execVerb(codec, pin, 0x00BU, 0xA000U, &ampR, 1U);
+                }
+                if (!rOk || ((ampL | ampR) & 0x80U) == 0U) {
+                    gUnmutedPinsMask |= bit;
+                }
             }
         }
     }
@@ -933,6 +1152,8 @@ struct AppleHDASymbols {
     mach_vm_address_t dpBroadcastMute;
     mach_vm_address_t dpBroadcastVolume;
     mach_vm_address_t engineClipOutputSamples;
+    mach_vm_address_t fgPerformPowerRailRestore;
+    mach_vm_address_t enginePerformAudioEngineStart;
 };
 
 static size_t resolvePrelinkedSymbols(mach_vm_address_t imageBase,
@@ -1209,6 +1430,24 @@ static bool applyAppleHDAPatches(KernelPatcher &patcher, const AppleHDASymbols &
         ICL_LOG("Native HDMI/DP Volume & Mute disabled via boot-arg");
     }
 
+    // Phase B3 (optional, non-fatal): auto-restore NID 2 (0x781=3), Pin D0, conn_sel, DIP & amp on S3 wake / stream start.
+    if (syms.fgPerformPowerRailRestore != 0 &&
+        syms.enginePerformAudioEngineStart != 0) {
+        bool wakeOk = true;
+        wakeOk &= routeFnShort(patcher, syms.fgPerformPowerRailRestore,
+                               reinterpret_cast<mach_vm_address_t>(wrapFgPerformPowerRailRestore),
+                               &gOrgFgPerformPowerRailRestore);
+        wakeOk &= routeFnShort(patcher, syms.enginePerformAudioEngineStart,
+                               reinterpret_cast<mach_vm_address_t>(wrapPerformAudioEngineStart),
+                               &gOrgPerformAudioEngineStart);
+        gWakeHookRouted = wakeOk;
+        if (!wakeOk) {
+            ICL_LOG("Warning: failed to route Phase B3 S3 wake-recovery hooks (EDID/pinSetControl recovery remains active)");
+        }
+    } else {
+        ICL_LOG("Warning: missing Phase B3 S3 wake-recovery symbols (EDID/pinSetControl recovery remains active)");
+    }
+
     // Phase C: Activate Ice Lake translation and atomically commit controller gCodecDescriptions[0].
     gAppleHDARouted = true;
     ICL_LOG("Routed 4 AppleHDA crash shields + 6 Ice Lake 0x8086280f targets via routeFunctionShort");
@@ -1222,7 +1461,7 @@ static bool solveAppleHDASymbolsViaPatcher(KernelPatcher &patcher, size_t index,
         const char *name;
         mach_vm_address_t *out;
     };
-    PatcherLookup table[18] = {
+    PatcherLookup table[20] = {
         { "__ZN21AppleHDAHDMI_DPDriver7messageEjP9IOServicePv", &syms.hdmiMessage },
         { "__ZN21AppleHDAHDMI_DPDriver21handleValidEDIDActionEP27HDAGFXHeadAssociationStruct", &syms.handleValidEDID },
         { "__ZN21AppleHDAHDMI_DPDriver23handleInvalidEDIDActionEP27HDAGFXHeadAssociationStruct", &syms.handleInvalidEDID },
@@ -1240,7 +1479,9 @@ static bool solveAppleHDASymbolsViaPatcher(KernelPatcher &patcher, size_t index,
         { "__ZN22AppleHDAEngineOutputDP19changeVolumeHandlerEP8OSObjectP14IOAudioControlii", &syms.dpChangeVolumeHandler },
         { "__ZN22AppleHDAEngineOutputDP34broadcastMuteToControlsWithBindingEP15AppleHDAPathSetjj", &syms.dpBroadcastMute },
         { "__ZN22AppleHDAEngineOutputDP36broadcastVolumeToControlsWithBindingEP15AppleHDAPathSetjjb", &syms.dpBroadcastVolume },
-        { "__ZN14AppleHDAEngine17clipOutputSamplesEPKvPvjjPK20_IOAudioStreamFormatP13IOAudioStream", &syms.engineClipOutputSamples }
+        { "__ZN14AppleHDAEngine17clipOutputSamplesEPKvPvjjPK20_IOAudioStreamFormatP13IOAudioStream", &syms.engineClipOutputSamples },
+        { "__ZN30AppleHDAFunctionGroup_8086280723performPowerRailRestoreEv", &syms.fgPerformPowerRailRestore },
+        { "__ZN14AppleHDAEngine23performAudioEngineStartEv", &syms.enginePerformAudioEngineStart }
     };
 
     for (auto &entry : table) {
@@ -1295,7 +1536,7 @@ static void *wrapWithPrelinkedInfoDict(OSDictionary *infoDict, bool doCoalesedSl
         };
         (void)resolvePrelinkedSymbols(imageBase, execSize, ctrlLookups, 1U);
     } else {
-        SymLookup hdaLookups[18] = {
+        SymLookup hdaLookups[20] = {
             { "__ZN21AppleHDAHDMI_DPDriver7messageEjP9IOServicePv", &hdaSyms.hdmiMessage },
             { "__ZN21AppleHDAHDMI_DPDriver21handleValidEDIDActionEP27HDAGFXHeadAssociationStruct", &hdaSyms.handleValidEDID },
             { "__ZN21AppleHDAHDMI_DPDriver23handleInvalidEDIDActionEP27HDAGFXHeadAssociationStruct", &hdaSyms.handleInvalidEDID },
@@ -1313,10 +1554,12 @@ static void *wrapWithPrelinkedInfoDict(OSDictionary *infoDict, bool doCoalesedSl
             { "__ZN22AppleHDAEngineOutputDP19changeVolumeHandlerEP8OSObjectP14IOAudioControlii", &hdaSyms.dpChangeVolumeHandler },
             { "__ZN22AppleHDAEngineOutputDP34broadcastMuteToControlsWithBindingEP15AppleHDAPathSetjj", &hdaSyms.dpBroadcastMute },
             { "__ZN22AppleHDAEngineOutputDP36broadcastVolumeToControlsWithBindingEP15AppleHDAPathSetjjb", &hdaSyms.dpBroadcastVolume },
-            { "__ZN14AppleHDAEngine17clipOutputSamplesEPKvPvjjPK20_IOAudioStreamFormatP13IOAudioStream", &hdaSyms.engineClipOutputSamples }
+            { "__ZN14AppleHDAEngine17clipOutputSamplesEPKvPvjjPK20_IOAudioStreamFormatP13IOAudioStream", &hdaSyms.engineClipOutputSamples },
+            { "__ZN30AppleHDAFunctionGroup_8086280723performPowerRailRestoreEv", &hdaSyms.fgPerformPowerRailRestore },
+            { "__ZN14AppleHDAEngine23performAudioEngineStartEv", &hdaSyms.enginePerformAudioEngineStart }
         };
-        const size_t found = resolvePrelinkedSymbols(imageBase, execSize, hdaLookups, 18U);
-        ICL_DBG("Prelinked AppleHDA resolved %zu/18 symbols at %p (size=0x%zx)",
+        const size_t found = resolvePrelinkedSymbols(imageBase, execSize, hdaLookups, 20U);
+        ICL_DBG("Prelinked AppleHDA resolved %zu/20 symbols at %p (size=0x%zx)",
                 found, reinterpret_cast<const void *>(imageBase), execSize);
     }
 
@@ -1539,7 +1782,7 @@ kern_return_t IceLakeHDMIAudio_kern_start(kmod_info_t * /*ki*/, void * /*d*/) {
     bool liluDebug = false;
     LiluAPI::Error err = lilu.shouldLoad(
         "IceLakeHDMIAudio",
-        107,
+        108,
         LiluAPI::AllowNormal | LiluAPI::AllowSafeMode,
         kDisableArgs, 1,
         kDebugArgs, 1,
@@ -1563,7 +1806,7 @@ kern_return_t IceLakeHDMIAudio_kern_start(kmod_info_t * /*ki*/, void * /*d*/) {
             ICL_LOG("onKextLoad registration error: %d", static_cast<int>(errKext));
         }
         if (errPatcher == LiluAPI::NoError) {
-            ICL_LOG("Registered Lilu v1.0.7 listeners (onPatcherLoad + onKextLoad)");
+            ICL_LOG("Registered Lilu v1.0.8 listeners (onPatcherLoad + onKextLoad)");
         }
     } else {
         ICL_LOG("Skipped loading via Lilu::shouldLoad (%d)", static_cast<int>(err));
@@ -1583,7 +1826,7 @@ kern_return_t IceLakeHDMIAudio_kern_stop(kmod_info_t * /*ki*/, void * /*d*/) {
 extern "C" kern_return_t _start(kmod_info_t *ki, void *data);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *data);
 
-KMOD_EXPLICIT_DECL(com.devduong.IceLakeHDMIAudio, "1.0.7", _start, _stop)
+KMOD_EXPLICIT_DECL(com.devduong.IceLakeHDMIAudio, "1.0.8", _start, _stop)
 __attribute__((visibility("default"))) kmod_start_func_t *_realmain = IceLakeHDMIAudio_kern_start;
 __attribute__((visibility("default"))) kmod_stop_func_t  *_antimain = IceLakeHDMIAudio_kern_stop;
 __attribute__((visibility("default"))) int _kext_apple_cc = __APPLE_CC__;

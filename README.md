@@ -13,7 +13,7 @@ Tested and verified on **Dell XPS 13 7390 2-in-1** (Intel Core i7-1065G7 Ice Lak
 - **Simultaneous DisplayPort / HDMI and analog audio**:
   - **`DisplayPort`** (`Output Source: DELL U2422H`, `48 kHz`, `2ch`, transport `DisplayPort`) appears in **System Settings → Sound → Output** and CoreAudio while **`Built-in Output` / `Built-in Input`** (`ALC289`, `layout-id = 11`) remain active.
   - Runtime telemetry on `IORegistryRoot` & `IOResources`:
-    - `IceLakeHDMIAudio-Version = "1.0.7"`
+    - `IceLakeHDMIAudio-Version = "1.0.8"`
     - `IceLakeHDMIAudio-KextStarted = Yes`, `PatcherReady = Yes`, `PrelinkHookRouted = Yes`
     - `IceLakeHDMIAudio-ControllerFound = Yes`, `ControllerPatched = Yes`
     - `IceLakeHDMIAudio-HDAShieldCount = 4`, `HDAShieldRouted = Yes`, `HDARouted = Yes`
@@ -23,13 +23,16 @@ Tested and verified on **Dell XPS 13 7390 2-in-1** (Intel Core i7-1065G7 Ice Lak
     - `IceLakeHDMIAudio-InitializedPinsMask = 3408` (`0xd50` = NIDs `4, 6, 8, 10, 11`)
     - `IceLakeHDMIAudio-InitializedConvsMask = 680` (`0x2a8` = NIDs `3, 5, 7, 9`)
     - `IceLakeHDMIAudio-UnmutedPinsMask = 1024` (`0x400` = Pin `10` unmuted)
-    - `IceLakeHDMIAudio-ActiveOutPinsMask = 1024` (`0x400`), `VolumeMuteHookRouted = Yes`, `VolumeControlActive = Yes`, `MuteControlActive = Yes`, `UserVolumeRaw = 254`, `UserMuted = No`
+    - `IceLakeHDMIAudio-ActiveOutPinsMask = 1024` (`0x400`), `VolumeMuteHookRouted = Yes`, `WakeHookRouted = Yes`, `VolumeControlActive = Yes`, `MuteControlActive = Yes`, `UserVolumeRaw = 254`, `UserMuted = No`, `WakeRestoreCount`
     - `IceLakeHDMIAudio-BlockedNullEvents = 0`
   - Active codec hardware state verified via `iclverb dump`:
     - **Converter `0x09`**: `power = 0x0` (D0), `stream_ch = 0x20`, `fmt = 0x0031`, `dig_conv = 0x00000111` (`DigEn = 1`), `ch_count = 0x1`.
     - **Pin `0x0a` (NID `10`)**: `pin_ctl = 0x40` (`PIN_OUT = 1`), `conn_sel = 0x3` (routed to Converter `9`), `pin_sense = 0x80000000`, `amp_out_l = 0x00000000`, `amp_out_r = 0x00000000` (unmuted), `dip_xmit = 0x000000c0`.
 
-- **Native macOS Volume Slider & Working Master Mute**: `AppleHDAEngineOutputDP` exposes both a Master Volume `IOAudioLevelControl` (`vol(master) = true`, `1..254`, `-64.0..0.0 dB`) and a Master Mute `IOAudioToggleControl` (`mute(master) = true`). When adjusted in Sound Settings, Control Center, or via F10/F11/F12, `IceLakeHDMIAudio` applies real-time Q16 integer logarithmic scaling (bit-perfect passthrough at `100%`, zeroed PCM + Pin Output Amplifier verb `0x3` when muted, 0 FPU/SIMD instructions in kernel, multi-layer passthrough fallback).
+- **Native macOS Volume Slider, Working Master Mute & S3 Sleep/Wake Recovery**:
+  - `AppleHDAEngineOutputDP` exposes both a Master Volume `IOAudioLevelControl` (`vol(master) = true`, `1..254`, `-64.0..0.0 dB`) and a Master Mute `IOAudioToggleControl` (`mute(master) = true`), using real-time Q16 integer logarithmic scaling (bit-perfect passthrough at `100%`, zero FPU/SIMD instructions in kernel).
+  - **Automatic S3 Sleep/Wake Hardware Recovery (`v1.0.8`)**: Restores `NID 2` (`0x781 = 0x3`), AFG/Pin `D0` power (clearing stale cached `[widget + 0x48]`), `conn_sel`, DP Audio InfoFrame DIP (`0x732 = 0xc0`), and Pin amp unmute (`0xb000`) across `performPowerRailRestore`, EDID/video power-on notifications, and `performAudioEngineStart`, preventing the post-wake silence caused by `AppleHDAFunctionGroup` running ~2.7s before `AppleIntelFramebuffer` wakes up.
+  - Telemetry adds `IceLakeHDMIAudio-WakeHookRouted = Yes` and `IceLakeHDMIAudio-WakeRestoreCount`.
 
 > [!NOTE]
 > At `100%` (`UserVolumeRaw = 254`, `UserMuted = No`), audio remains 100% bit-perfect passthrough. Adjust `-iclhdmivoloff` (or `-iclhdmimuteoff`) in boot-args at any time to fall back to fixed-volume HDMI/DP output.
@@ -53,7 +56,7 @@ Tested and verified on **Dell XPS 13 7390 2-in-1** (Intel Core i7-1065G7 Ice Lak
 5. **`SimpleHDA` loading lifecycle on Tahoe**:
    - `AppleHDA.kext` is no longer present in `/System/Library/Extensions/` on Tahoe. `SimpleHDA` registers `AppleHDAController` and `AppleHDA` after `Lilu` finishes its initial `onKextLoad` pass, so traditional `onKextLoad` listeners never see them.
 
-### `IceLakeHDMIAudio.kext` Architecture (`v1.0.7`)
+### `IceLakeHDMIAudio.kext` Architecture (`v1.0.8`)
 
 1. **`IOService` & `IOKitPersonalities` Bootstrap**:
    - Declares `IOClass = IceLakeHDMIAudio`, `IOProviderClass = IOResources`, `IOResourceMatch = IOKit` in `Info.plist` together with `KMOD_EXPLICIT_DECL` (`_start`/`_stop` from `libkmod`) so XNU invokes `IceLakeHDMIAudio_kern_start` during boot.
@@ -73,6 +76,8 @@ Tested and verified on **Dell XPS 13 7390 2-in-1** (Intel Core i7-1065G7 Ice Lak
    - **Phase B2 — Native Master Volume, Mute & Safe PCM Scaling (`AppleHDAEngineOutputDP` + `AppleHDAEngine`)**:
      - Routes `initHardware`, `intialiseMCCSControls`, `changeMuteHandler`, `changeVolumeHandler`, `broadcastMuteToControlsWithBinding`, `broadcastVolumeToControlsWithBinding`, and `AppleHDAEngine::clipOutputSamples` to expose native Master Volume (`+0x450 = 1`) and Master Mute (`+0x453 = 1`) controls while bypassing MCCS I2C timers.
      - Applies 256-entry Q16 fixed-point logarithmic attenuation (`kVolumeGainQ16`, vectorization disabled -> zero `%xmm/%ymm/%zmm` instructions) for LPCM signed little-endian 16/32-bit streams (`100%` passthrough at `raw >= 254`, `bzero` silence + verb `0x3` mute at `muted || raw <= 1`), automatically falling back to untouched passthrough on any non-matching stream or hook failure.
+   - **Phase B3 — Automatic S3 Sleep/Wake & Engine Start Recovery (`performPowerRailRestore` + `performAudioEngineStart` + pre-EDID/Pin guards)**:
+     - Routes `AppleHDAFunctionGroup_80862807::performPowerRailRestore` and `AppleHDAEngine::performAudioEngineStart` (non-fatal) and runs `ensureIceLakeCodecWakeState` before `handleValidEDIDAction`, `handleVideoFormatChangeAction`, and `pinSetControl(0x40)` so Vendor Root `NID 2` (`0x781 = 0x3`), AFG/Pin `D0` power (clearing stale cached `[widget + 0x48]`), `conn_sel`, DP Audio InfoFrame DIP (`0x732 = 0xc0`), and unmute (`0x3, 0xb000`) are restored whenever hardware resets across S3 Sleep/Wake or idle D3 power-down.
    - **Phase C — Controller Commit**: Writes `*gPendingControllerSlot = 0x8086280f` under `MachInfo::setKernelWriting` **only after** all 4 crash shields and all 6 Ice Lake hooks succeed.
 4. **Userland Verb Diagnostics (`setProperties` + `iclverb`)**:
    - `IceLakeHDMIAudio::setProperties` accepts a 64-bit `ICLVerbs` array (`(nid << 32) | (verb << 16) | param`, up to 256 verbs, `nid <= 0x0b`), executes them on the codec `WorkLoop` (`executeVerb` at `vtable +0x868`), and publishes results in `ICLVerbResults`.
